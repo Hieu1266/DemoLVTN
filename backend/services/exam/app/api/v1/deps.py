@@ -70,8 +70,8 @@ from app.core.config import settings
 security = HTTPBearer()
 
 # Tự động lấy host từ biến môi trường, mặc định fallback về localhost
-REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
-REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
+_raw_redis_port = os.getenv("REDIS_PORT", "6379")
+REDIS_PORT = int(_raw_redis_port.split(":")[-1])
 
 # Khai báo kết nối Redis với Timeout ngắn (1 giây) để không làm ngâm request
 redis_client = redis.Redis(

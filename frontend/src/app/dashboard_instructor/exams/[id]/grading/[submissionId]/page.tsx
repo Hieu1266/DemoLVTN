@@ -57,7 +57,7 @@ export default function StudentSubmissionGradingPage() {
     const rawScore = scores[questionId] ?? 0;
 
     if (rawScore < 0 || rawScore > maxPts) {
-      alert(`Điểm chấm phải nằm trong khoảng từ 0 đến ${maxPts} điểm!`);
+      alert(`diam chấm phải nằm trong khoảng từ 0 đến ${maxPts} điểm!`);
       return;
     }
 
