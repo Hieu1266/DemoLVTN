@@ -2,19 +2,49 @@
 import { getToken } from "./session";
 
 // 1. Hàm helper lấy Base URL linh hoạt cho Server & Client
+// export function getAuthApiUrl(): string {
+//   if (typeof window === "undefined") {
+//     return process.env.INTERNAL_AUTH_API_URL || "http://api-gateway:8088/api/v1";
+//   }
+//   return `http://${window.location.hostname}:30888/api/v1`;
+// }
+
+// export function getExamApiUrl(): string {
+//   if (typeof window === "undefined") {
+//     return process.env.INTERNAL_EXAM_API_URL || "http://api-gateway:8088/api/v1";
+//   }
+//   return `http://${window.location.hostname}:30888/api/v1`;
+// }
+
+
 export function getAuthApiUrl(): string {
   if (typeof window === "undefined") {
-    return process.env.INTERNAL_AUTH_API_URL || "http://api-gateway:8088/api/v1";
+    return (
+      process.env.INTERNAL_AUTH_API_URL ||
+      process.env.NEXT_PUBLIC_AUTH_API_URL ||
+      "http://api-gateway:8088/api/v1"
+    );
   }
-  return `http://${window.location.hostname}:30888/api/v1`;
+  return (
+    process.env.NEXT_PUBLIC_AUTH_API_URL ||
+    `http://${window.location.hostname}:30888/api/v1`
+  );
 }
 
 export function getExamApiUrl(): string {
   if (typeof window === "undefined") {
-    return process.env.INTERNAL_EXAM_API_URL || "http://api-gateway:8088/api/v1";
+    return (
+      process.env.INTERNAL_EXAM_API_URL ||
+      process.env.NEXT_PUBLIC_EXAM_API_URL ||
+      "http://api-gateway:8088/api/v1"
+    );
   }
-  return `http://${window.location.hostname}:30888/api/v1`;
+  return (
+    process.env.NEXT_PUBLIC_EXAM_API_URL ||
+    `http://${window.location.hostname}:30888/api/v1`
+  );
 }
+
 
 // 2. Export hằng số AUTH_URL & EXAM_URL tương thích với các file action (auth.ts, instructor.ts, exam.ts, question.ts)
 export const AUTH_URL = getAuthApiUrl();

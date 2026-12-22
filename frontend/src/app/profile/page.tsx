@@ -80,7 +80,7 @@ export default function ProfilePage() {
           lastname: lastname.trim() || null,
           firstname: firstname.trim() || null,
           birthdate: birthdate || null,
-          avatar_url: avatarUrl.trim() || null,
+          avatar_url: avatarUrl.trim() || "https://picsum.photos/400/300?random=1",
           bio: bio.trim() || null,
         }),
       });
@@ -284,7 +284,7 @@ export default function ProfilePage() {
                 <input
                   type="url"
                   maxLength={500}
-                  placeholder="https://example.com/avatar.png"
+                  placeholder="https://picsum.photos/400/300?random=1"
                   value={avatarUrl}
                   onChange={(e) => setAvatarUrl(e.target.value)}
                   className={`${input} w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-4 focus:ring-indigo-500/10`}
