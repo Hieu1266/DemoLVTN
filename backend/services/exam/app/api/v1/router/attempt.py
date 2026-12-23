@@ -1010,19 +1010,29 @@ def _get_saved_draft(redis: Redis, attempt: Attempt) -> Dict[str, Any]:
     return saved_ans if isinstance(saved_ans, dict) else {}
 
 
-def _auto_submit_expired(db: Session, redis: Redis, attempt: Attempt) -> Attempt:
-    """Tự động chấm điểm theo bản nháp mới nhất và đóng bài khi quá hạn."""
-    draft_ans = _get_saved_draft(redis, attempt)
+def _auto_submit_expired(db: Session, redis: Redis, attempt_id: UUID) -> Optional[Attempt]:
+    """Khóa dòng Attempt bằng SELECT ... FOR UPDATE, tự chấm theo bản nháp mới nhất rồi đóng bài."""
+    locked_attempt = db.exec(
+        select(Attempt)
+        .where(Attempt.attempt_id == attempt_id)
+        .with_for_update()
+    ).first()
+
+    if not locked_attempt or locked_attempt.status != "IN_PROGRESS":
+        return locked_attempt
+
+    draft_ans = _get_saved_draft(redis, locked_attempt)
     result = crud_attempt.process_submit(
         db,
-        attempt=attempt,
+        attempt=locked_attempt,
         submit_data=SubmitAttemptRequest(answers=draft_ans),
     )
     try:
-        redis.delete(f"exam:draft:{attempt.attempt_id}")
+        redis.delete(f"exam:draft:{attempt_id}")
     except Exception:
         pass
     return result
+
 
 
 def _load_snapshot_questions(db: Session, attempt_id: UUID) -> List[StudentQuestionView]:
@@ -1264,12 +1274,17 @@ def save_attempt_draft(
         )
 
     answers = payload.get("answers", payload)
+    # 1. Ghi xuống DB để đảm bảo không mất nháp nếu Redis restart
+    attempt.draft_answers = answers if isinstance(answers, dict) else {}
+    db.add(attempt)
+    db.commit()
+
+    # 2. Vẫn ghi lên Redis để đọc nhanh
     try:
         redis.set(f"exam:draft:{attempt_id}", json.dumps(answers), ex=86400)
-        return {"status": "success", "message": "Đã lưu nháp vào Redis"}
+        return {"status": "success", "message": "Đã lưu nháp thành công"}
     except Exception:
-        return {"status": "warning", "message": "Redis tạm gián đoạn"}
-
+        return {"status": "warning", "message": "Đã lưu nháp vào DB (Redis tạm gián đoạn)"}
 
 @router.post("/{attempt_id}/submit", response_model=AttemptResponse)
 def submit_exam(
