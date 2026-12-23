@@ -987,6 +987,44 @@ def _check_attempt_owner(attempt: Attempt, current_user: dict) -> None:
         )
 
 
+def _is_expired(attempt: Attempt, grace_seconds: int = SUBMIT_GRACE_SECONDS) -> bool:
+    if not attempt.deadline_at:
+        return False
+    deadline_utc = _ensure_utc(attempt.deadline_at)
+    if not deadline_utc:
+        return False
+    return datetime.now(timezone.utc) > deadline_utc + timedelta(seconds=grace_seconds)
+
+
+def _get_saved_draft(redis: Redis, attempt: Attempt) -> Dict[str, Any]:
+    """Ưu tiên lấy bản nháp từ Redis, không có mới lấy trong DB."""
+    saved_ans: Dict[str, Any] = {}
+    try:
+        draft_raw = redis.get(f"exam:draft:{attempt.attempt_id}")
+        if draft_raw:
+            saved_ans = json.loads(draft_raw)
+    except Exception:
+        pass
+    if not saved_ans:
+        saved_ans = attempt.draft_answers or {}
+    return saved_ans if isinstance(saved_ans, dict) else {}
+
+
+def _auto_submit_expired(db: Session, redis: Redis, attempt: Attempt) -> Attempt:
+    """Tự động chấm điểm theo bản nháp mới nhất và đóng bài khi quá hạn."""
+    draft_ans = _get_saved_draft(redis, attempt)
+    result = crud_attempt.process_submit(
+        db,
+        attempt=attempt,
+        submit_data=SubmitAttemptRequest(answers=draft_ans),
+    )
+    try:
+        redis.delete(f"exam:draft:{attempt.attempt_id}")
+    except Exception:
+        pass
+    return result
+
+
 def _load_snapshot_questions(db: Session, attempt_id: UUID) -> List[StudentQuestionView]:
     rows = db.exec(
         select(AttemptAnswer)
@@ -1039,26 +1077,21 @@ def join_exam(
 
     active_attempt = next((a for a in user_attempts if a.status == "IN_PROGRESS"), None)
     if active_attempt:
-        saved_ans = {}
-        try:
-            draft_raw = redis.get(f"exam:draft:{active_attempt.attempt_id}")
-            if draft_raw:
-                saved_ans = json.loads(draft_raw)
-        except Exception:
-            pass
-        if not saved_ans:
-            saved_ans = active_attempt.draft_answers or {}
-
-        return JoinExamResponse(
-            attempt_id=active_attempt.attempt_id,
-            exam_name=exam.exam_name,
-            duration_minutes=exam.duration_minutes,
-            allow_review_answers=exam.allow_review_answers,
-            started_at=active_attempt.started_at,
-            deadline_at=active_attempt.deadline_at or (active_attempt.started_at + timedelta(minutes=exam.duration_minutes)),
-            saved_answers=saved_ans,
-            questions=_load_snapshot_questions(db, active_attempt.attempt_id),
-        )
+        # Nếu bài đang dở đã quá hạn -> tự động chấm theo bản nháp và đóng bài
+        if _is_expired(active_attempt):
+            _auto_submit_expired(db, redis, active_attempt)
+        else:
+            saved_ans = _get_saved_draft(redis, active_attempt)
+            return JoinExamResponse(
+                attempt_id=active_attempt.attempt_id,
+                exam_name=exam.exam_name,
+                duration_minutes=exam.duration_minutes,
+                allow_review_answers=exam.allow_review_answers,
+                started_at=active_attempt.started_at,
+                deadline_at=active_attempt.deadline_at or (active_attempt.started_at + timedelta(minutes=exam.duration_minutes)),
+                saved_answers=saved_ans,
+                questions=_load_snapshot_questions(db, active_attempt.attempt_id),
+            )
 
     completed_count = len([a for a in user_attempts if a.status in ("COMPLETED", "NEEDS_GRADING")])
     if exam.max_attempts is not None and int(exam.max_attempts) > 0 and completed_count >= int(exam.max_attempts):
@@ -1132,10 +1165,8 @@ def get_attempt_result(
     if not attempt:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài làm thi!")
 
-    # [FIX 2] Kiểm tra chủ bài
     _check_attempt_owner(attempt, current_user)
 
-    # [FIX 1] Chặn xem kết quả / lộ đáp án khi bài đang làm dở
     if attempt.status == "IN_PROGRESS":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1191,21 +1222,11 @@ def get_attempt_detail(
     if not attempt:
         raise HTTPException(status_code=404, detail="Không tìm thấy lượt làm bài thi!")
 
-    # [FIX 2] Kiểm tra chủ bài
     _check_attempt_owner(attempt, current_user)
 
     exam = crud_exam.get_by_id(db, exam_id=attempt.exam_id)
     duration = exam.duration_minutes if exam else 60
-
-    saved_ans = {}
-    try:
-        draft_raw = redis.get(f"exam:draft:{attempt_id}")
-        if draft_raw:
-            saved_ans = json.loads(draft_raw)
-    except Exception:
-        pass
-    if not saved_ans:
-        saved_ans = attempt.draft_answers or {}
+    saved_ans = _get_saved_draft(redis, attempt)
 
     return JoinExamResponse(
         attempt_id=attempt.attempt_id,
@@ -1231,10 +1252,16 @@ def save_attempt_draft(
     if not attempt:
         raise HTTPException(status_code=404, detail="Không tìm thấy lượt làm bài thi!")
 
-    # [FIX 2] Kiểm tra chủ bài + không cho ghi nháp khi đã nộp
     _check_attempt_owner(attempt, current_user)
     if attempt.status != "IN_PROGRESS":
         raise HTTPException(status_code=400, detail="Bài thi đã kết thúc, không thể lưu nháp!")
+
+    # BẮT BUỘC CHẶN LƯU NHÁP SAU HẠN để tránh ghi thêm đáp án sau giờ
+    if _is_expired(attempt):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Đã hết thời gian làm bài, không thể lưu nháp!",
+        )
 
     answers = payload.get("answers", payload)
     try:
@@ -1258,21 +1285,15 @@ def submit_exam(
 
     _check_attempt_owner(attempt, current_user)
 
-    # [FIX 3] Chặn nộp lại bài đã nộp
     if attempt.status != "IN_PROGRESS":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Bài thi đã được nộp trước đó!",
         )
 
-    # [FIX 3] Chặn nộp trễ quá deadline_at (cộng grace period 15s cho độ trễ mạng)
-    if attempt.deadline_at:
-        deadline_utc = _ensure_utc(attempt.deadline_at)
-        if deadline_utc and datetime.now(timezone.utc) > deadline_utc + timedelta(seconds=SUBMIT_GRACE_SECONDS):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Đã quá thời gian làm bài, không thể nộp bài!",
-            )
+    # Nếu quá hạn -> tự chấm theo bản nháp (Redis -> fallback DB) rồi đóng bài thay vì báo lỗi
+    if _is_expired(attempt):
+        return _auto_submit_expired(db, redis, attempt)
 
     result = crud_attempt.process_submit(db, attempt=attempt, submit_data=submit_data)
     try:
