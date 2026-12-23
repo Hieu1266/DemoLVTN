@@ -204,8 +204,8 @@ from app.core.roles import ROLE_NAMES
 # Prefix /users để khớp với Frontend gọi /api/v1/users/...
 router = APIRouter(prefix="/users", tags=["users"])
 
-STUDENT_ROLE_ID = 3
-INSTRUCTOR_ROLE_ID = 2
+STUDENT_ROLE_ID = 2
+INSTRUCTOR_ROLE_ID = 3
 
 
 def require_admin(user: User = Depends(get_current_user)) -> User:
