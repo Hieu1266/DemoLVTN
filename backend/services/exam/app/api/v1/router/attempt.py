@@ -935,7 +935,6 @@
 
 
 # code mới
-
 import json
 from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Any, Optional
@@ -1034,7 +1033,6 @@ def _auto_submit_expired(db: Session, redis: Redis, attempt_id: UUID) -> Optiona
     return result
 
 
-
 def _load_snapshot_questions(db: Session, attempt_id: UUID) -> List[StudentQuestionView]:
     rows = db.exec(
         select(AttemptAnswer)
@@ -1087,9 +1085,10 @@ def join_exam(
 
     active_attempt = next((a for a in user_attempts if a.status == "IN_PROGRESS"), None)
     if active_attempt:
-        # Nếu bài đang dở đã quá hạn -> tự động chấm theo bản nháp và đóng bài
         if _is_expired(active_attempt):
-            _auto_submit_expired(db, redis, active_attempt)
+            closed = _auto_submit_expired(db, redis, active_attempt.attempt_id)
+            if closed:
+                active_attempt.status = closed.status
         else:
             saved_ans = _get_saved_draft(redis, active_attempt)
             return JoinExamResponse(
@@ -1127,6 +1126,7 @@ def join_exam(
 @router.get("/my-history")
 def get_my_attempts(
     db: Session = Depends(get_db),
+    redis: Redis = Depends(get_redis),
     current_user: dict = Depends(get_current_user),
 ):
     user_id = _get_user_id(current_user)
@@ -1137,6 +1137,13 @@ def get_my_attempts(
         .order_by(Attempt.started_at.asc())
     ).all()
 
+    updated_map: Dict[UUID, Attempt] = {}
+    for att, _ in history_asc:
+        if att.status == "IN_PROGRESS" and _is_expired(att):
+            closed = _auto_submit_expired(db, redis, att.attempt_id)
+            if closed:
+                updated_map[att.attempt_id] = closed
+
     exam_counts: Dict[str, int] = {}
     attempt_ordinal: Dict[str, int] = {}
     for att, _ in history_asc:
@@ -1146,6 +1153,7 @@ def get_my_attempts(
 
     out = []
     for att, ex in reversed(history_asc):
+        att = updated_map.get(att.attempt_id, att)
         eid = str(att.exam_id)
         ord_num = attempt_ordinal[str(att.attempt_id)]
         base_name = ex.exam_name if ex else "Bài thi"
@@ -1234,6 +1242,11 @@ def get_attempt_detail(
 
     _check_attempt_owner(attempt, current_user)
 
+    if attempt.status == "IN_PROGRESS" and _is_expired(attempt):
+        closed = _auto_submit_expired(db, redis, attempt.attempt_id)
+        if closed:
+            attempt = closed
+
     exam = crud_exam.get_by_id(db, exam_id=attempt.exam_id)
     duration = exam.duration_minutes if exam else 60
     saved_ans = _get_saved_draft(redis, attempt)
@@ -1266,7 +1279,6 @@ def save_attempt_draft(
     if attempt.status != "IN_PROGRESS":
         raise HTTPException(status_code=400, detail="Bài thi đã kết thúc, không thể lưu nháp!")
 
-    # BẮT BUỘC CHẶN LƯU NHÁP SAU HẠN để tránh ghi thêm đáp án sau giờ
     if _is_expired(attempt):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1274,17 +1286,16 @@ def save_attempt_draft(
         )
 
     answers = payload.get("answers", payload)
-    # 1. Ghi xuống DB để đảm bảo không mất nháp nếu Redis restart
     attempt.draft_answers = answers if isinstance(answers, dict) else {}
     db.add(attempt)
     db.commit()
 
-    # 2. Vẫn ghi lên Redis để đọc nhanh
     try:
         redis.set(f"exam:draft:{attempt_id}", json.dumps(answers), ex=86400)
         return {"status": "success", "message": "Đã lưu nháp thành công"}
     except Exception:
         return {"status": "warning", "message": "Đã lưu nháp vào DB (Redis tạm gián đoạn)"}
+
 
 @router.post("/{attempt_id}/submit", response_model=AttemptResponse)
 def submit_exam(
@@ -1306,9 +1317,8 @@ def submit_exam(
             detail="Bài thi đã được nộp trước đó!",
         )
 
-    # Nếu quá hạn -> tự chấm theo bản nháp (Redis -> fallback DB) rồi đóng bài thay vì báo lỗi
     if _is_expired(attempt):
-        return _auto_submit_expired(db, redis, attempt)
+        return _auto_submit_expired(db, redis, attempt.attempt_id)
 
     result = crud_attempt.process_submit(db, attempt=attempt, submit_data=submit_data)
     try:
