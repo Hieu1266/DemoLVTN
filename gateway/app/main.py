@@ -511,8 +511,9 @@ SERVICE_ROUTES = {
     "/api/v1/exam": "exam",
     "/api/v1/exams": "exam",
     "/api/v1/attempts": "exam",
+    "/api/v1/subjects": "exam",
+    "/api/v1/chapters": "exam",
 }
-
 # Mọi thứ không khớp -> DEFAULT_TIER (3). Thêm endpoint lấy đề / xem kết quả vào đây nếu cần ưu tiên.
 API_TIERS = [
     (re.compile(r"^/api/v1/attempts/[^/]+/submit/?$"), 1),
