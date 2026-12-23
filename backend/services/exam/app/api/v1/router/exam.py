@@ -552,8 +552,6 @@
 
 
 
-
-
 import os
 import urllib.parse
 from typing import List, Dict, Any, Optional
@@ -574,6 +572,41 @@ from app.models.attempt import Attempt
 from app.models.attempt_answer import AttemptAnswer
 
 router = APIRouter()
+
+ALLOWED_UPDATE_FIELDS = {
+    "exam_name",
+    "access_code",
+    "duration_minutes",
+    "allow_review_answers",
+    "max_attempts",
+    "start_at",
+    "end_at",
+    "status_id",
+    "subject_id",
+}
+
+
+def require_instructor(current_user: dict = Depends(get_current_user)) -> dict:
+    role = str(current_user.get("role") or current_user.get("user_role") or "").upper()
+    if role not in ("INSTRUCTOR", "TEACHER", "ADMIN"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Chỉ giảng viên hoặc quản trị viên mới có quyền thực hiện thao tác này!",
+        )
+    return current_user
+
+
+def _get_user_id(current_user: dict) -> str:
+    return str(current_user.get("user_id") or current_user.get("id") or current_user.get("sub") or "")
+
+
+def _check_exam_owner(exam: Exam, current_user: dict) -> None:
+    role = str(current_user.get("role") or current_user.get("user_role") or "").upper()
+    if role != "ADMIN" and str(exam.owner_id) != _get_user_id(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn không có quyền thao tác trên đề thi của người khác!",
+        )
 
 
 def _get_user_db_engine():
@@ -647,9 +680,13 @@ def _resolve_answer_text(ans_value: Any, options: List[Any]) -> Any:
 @router.get("/")
 def get_all_exams(
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_instructor),
 ):
-    return db.exec(select(Exam).order_by(Exam.created_at.desc())).all()
+    role = str(current_user.get("role") or current_user.get("user_role") or "").upper()
+    if role == "ADMIN":
+        return db.exec(select(Exam).order_by(Exam.created_at.desc())).all()
+    owner_id = UUID(_get_user_id(current_user))
+    return crud_exam.get_instructor_exams(db, instructor_id=owner_id)
 
 
 @router.post("")
@@ -657,10 +694,9 @@ def get_all_exams(
 def create_new_exam(
     payload: Dict[str, Any],
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_instructor),
 ):
-    user_id_str = current_user.get("user_id") or current_user.get("id") or current_user.get("sub")
-    owner_id = UUID(str(user_id_str))
+    owner_id = UUID(_get_user_id(current_user))
     if "matrix_rules" in payload and "matrix" not in payload:
         payload["matrix"] = payload["matrix_rules"]
     return crud_exam.create_exam(db, payload=payload, owner_id=owner_id)
@@ -670,11 +706,12 @@ def create_new_exam(
 def get_exam_by_id(
     exam_id: UUID,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_instructor),
 ):
     exam = crud_exam.get_by_id(db, exam_id)
     if not exam:
         raise HTTPException(status_code=404, detail="Không tìm thấy đề thi!")
+    _check_exam_owner(exam, current_user)
 
     exam_dict = exam.model_dump()
     exam_dict["matrix"] = [m.model_dump() for m in crud_exam.get_exam_matrix(db, exam_id)]
@@ -687,11 +724,12 @@ def attach_exam_questions(
     exam_id: UUID,
     payload: Dict[str, Any],
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_instructor),
 ):
     exam = crud_exam.get_by_id(db, exam_id)
     if not exam:
         raise HTTPException(status_code=404, detail="Không tìm thấy đề thi!")
+    _check_exam_owner(exam, current_user)
     items = payload.get("questions", [])
     crud_exam.attach_questions(db, exam_id=exam_id, items=items)
     return {"status": "success", "message": "Đã gắn câu hỏi vào đề thi."}
@@ -703,26 +741,28 @@ def update_exam_by_id(
     exam_id: UUID,
     payload: Dict[str, Any],
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_instructor),
 ):
     exam = crud_exam.get_by_id(db, exam_id)
     if not exam:
         raise HTTPException(status_code=404, detail="Không tìm thấy đề thi!")
+    _check_exam_owner(exam, current_user)
 
     for key, value in payload.items():
-        if hasattr(exam, key):
-            if key in ("start_at", "end_at"):
-                value = parse_dt(value)
-            elif key == "max_attempts":
-                if value is None or value == "":
+        if key not in ALLOWED_UPDATE_FIELDS or not hasattr(exam, key):
+            continue
+        if key in ("start_at", "end_at"):
+            value = parse_dt(value)
+        elif key == "max_attempts":
+            if value is None or value == "":
+                value = None
+            else:
+                try:
+                    int_val = int(value)
+                    value = None if int_val <= 0 else int_val
+                except (ValueError, TypeError):
                     value = None
-                else:
-                    try:
-                        int_val = int(value)
-                        value = None if int_val <= 0 else int_val
-                    except (ValueError, TypeError):
-                        value = None
-            setattr(exam, key, value)
+        setattr(exam, key, value)
 
     exam.updated_at = datetime.now(timezone.utc)
     db.add(exam)
@@ -730,16 +770,29 @@ def update_exam_by_id(
     db.refresh(exam)
     return exam
 
+
 @router.delete("/{exam_id}")
-def delete_exam_by_id(exam_id: UUID, db: Session = Depends(get_db)):
+def delete_exam_by_id(
+    exam_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_instructor),
+):
     exam = db.get(Exam, exam_id)
     if not exam:
         raise HTTPException(status_code=404, detail="Không tìm thấy đề thi.")
+    _check_exam_owner(exam, current_user)
+
     if exam.status_id in ("PUBLISHED", "CLOSED"):
-        raise HTTPException(status_code=400, detail="Đề thi đã được triển khai hoặc đã đóng. Vui lòng không xóa!")
+        raise HTTPException(
+            status_code=400,
+            detail="Đề thi đã được triển khai hoặc đã đóng. Vui lòng không xóa!",
+        )
     has_attempt = db.exec(select(Attempt).where(Attempt.exam_id == exam_id)).first()
     if has_attempt:
-        raise HTTPException(status_code=400, detail="Đề thi đã có sinh viên làm bài, không thể xóa!")
+        raise HTTPException(
+            status_code=400,
+            detail="Đề thi đã có sinh viên làm bài, không thể xóa!",
+        )
     db.delete(exam)
     db.commit()
     return {"message": "Xóa đề thi thành công."}
@@ -752,8 +805,13 @@ def get_exam_submissions(
     page_size: int = Query(15, ge=1, le=100),
     status_filter: Optional[str] = Query(None, alias="status"),
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_instructor),
 ):
+    exam = crud_exam.get_by_id(db, exam_id)
+    if not exam:
+        raise HTTPException(status_code=404, detail="Không tìm thấy đề thi!")
+    _check_exam_owner(exam, current_user)
+
     filters = [Attempt.exam_id == exam_id, Attempt.status != "IN_PROGRESS"]
     if status_filter and status_filter.upper() != "ALL":
         st = status_filter.upper()
@@ -806,13 +864,16 @@ def get_submission_detail_for_grading(
     attempt_id: UUID,
     exam_id: Optional[UUID] = None,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_instructor),
 ):
     attempt = crud_attempt.get_by_id(db, attempt_id)
     if not attempt:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài làm thi!")
 
     exam = crud_exam.get_by_id(db, exam_id=attempt.exam_id)
+    if exam:
+        _check_exam_owner(exam, current_user)
+
     u_info = _get_users_map_from_db([attempt.user_id]).get(str(attempt.user_id), {})
     short_uid = str(attempt.user_id)[:8]
 
@@ -873,11 +934,15 @@ def grade_submission(
     payload: Dict[str, Any],
     exam_id: Optional[UUID] = None,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_instructor),
 ):
     attempt = crud_attempt.get_by_id(db, attempt_id)
     if not attempt:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài làm!")
+
+    exam = crud_exam.get_by_id(db, exam_id=attempt.exam_id)
+    if exam:
+        _check_exam_owner(exam, current_user)
 
     raw_grades = payload.get("grades", payload.get("answers", {}))
     grades_map: Dict[str, Any] = {}

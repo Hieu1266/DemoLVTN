@@ -163,17 +163,42 @@
 
 # code mới
 
-
 from decimal import Decimal
 from typing import Dict, Any, Optional
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select, or_
 
 from app.api.v1.deps import get_db, get_current_user
 from app.models.question import Question
 
 router = APIRouter()
+
+
+def require_instructor(current_user: dict = Depends(get_current_user)) -> dict:
+    role = str(current_user.get("role") or current_user.get("user_role") or "").upper()
+    if role not in ("INSTRUCTOR", "TEACHER", "ADMIN"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Chỉ giảng viên hoặc quản trị viên mới có quyền truy cập ngân hàng câu hỏi!",
+        )
+    return current_user
+
+
+def _get_user_id(current_user: dict) -> str:
+    return str(current_user.get("user_id") or current_user.get("id") or current_user.get("sub") or "")
+
+
+def _check_question_owner(question: Question, current_user: dict) -> None:
+    role = str(current_user.get("role") or current_user.get("user_role") or "").upper()
+    if role == "ADMIN":
+        return
+    if question.owner_id and str(question.owner_id) != _get_user_id(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn không có quyền sửa hoặc xóa câu hỏi của người khác!",
+        )
 
 
 @router.get("/bank")
@@ -184,14 +209,15 @@ def get_question_bank(
     level: Optional[str] = Query(default=None),
     search: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_instructor),
 ):
     conditions = [Question.exam_id == None]
 
-    user_id_str = current_user.get("user_id") or current_user.get("id")
-    if user_id_str:
+    role = str(current_user.get("role") or current_user.get("user_role") or "").upper()
+    user_id_str = _get_user_id(current_user)
+    if role != "ADMIN" and user_id_str:
         try:
-            u_uuid = UUID(str(user_id_str))
+            u_uuid = UUID(user_id_str)
             conditions.append(or_(Question.owner_id == u_uuid, Question.owner_id == None))
         except (ValueError, TypeError):
             pass
@@ -240,10 +266,9 @@ def get_question_bank(
 def create_bank_question(
     payload: Dict[str, Any],
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_instructor),
 ):
-    user_id_str = current_user.get("user_id") or current_user.get("id")
-    owner_id = UUID(str(user_id_str))
+    owner_id = UUID(_get_user_id(current_user))
 
     chapter_id_raw = payload.get("chapter_id")
     chapter_id = UUID(str(chapter_id_raw)) if chapter_id_raw else None
@@ -271,11 +296,13 @@ def update_question(
     question_id: UUID,
     payload: Dict[str, Any],
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_instructor),
 ):
     question = db.get(Question, question_id)
     if not question:
         raise HTTPException(status_code=404, detail="Không tìm thấy câu hỏi.")
+
+    _check_question_owner(question, current_user)
 
     if "question_type" in payload or "type" in payload:
         question.question_type = str(payload.get("question_type") or payload.get("type")).lower()
@@ -298,18 +325,17 @@ def update_question(
     return question
 
 
-from sqlalchemy.exc import IntegrityError
-from fastapi import HTTPException
-
 @router.delete("/{question_id}")
 def delete_question(
     question_id: UUID,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_instructor),
 ):
     q = db.get(Question, question_id)
     if not q:
         raise HTTPException(status_code=404, detail="Không tìm thấy câu hỏi.")
+
+    _check_question_owner(q, current_user)
 
     try:
         db.delete(q)

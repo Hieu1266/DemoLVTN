@@ -9,6 +9,16 @@ from app.models.subject import Subject, Chapter
 router = APIRouter()
 
 
+def require_instructor(current_user: dict = Depends(get_current_user)) -> dict:
+    role = str(current_user.get("role") or current_user.get("user_role") or "").upper()
+    if role not in ("INSTRUCTOR", "TEACHER", "ADMIN"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Chỉ giảng viên hoặc quản trị viên mới có quyền thực hiện thao tác này!",
+        )
+    return current_user
+
+
 @router.get("", response_model=List[Subject])
 @router.get("/", response_model=List[Subject])
 def list_subjects(
@@ -23,7 +33,7 @@ def list_subjects(
 def create_subject(
     payload: Dict[str, Any],
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_instructor),
 ):
     code = str(payload.get("code", "")).strip().upper()
     name = str(payload.get("name", "")).strip()
@@ -45,7 +55,7 @@ def create_subject(
 def delete_subject(
     subject_id: UUID,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_instructor),
 ):
     sub = db.get(Subject, subject_id)
     if not sub:
@@ -73,7 +83,7 @@ def create_chapter(
     subject_id: UUID,
     payload: Dict[str, Any],
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_instructor),
 ):
     sub = db.get(Subject, subject_id)
     if not sub:

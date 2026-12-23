@@ -936,12 +936,11 @@
 
 # code mới
 
-
 import json
 from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Any, Optional
 from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlmodel import Session, select
 from redis import Redis
 
@@ -961,6 +960,8 @@ from app.schemas.attempt import (
 
 router = APIRouter()
 
+SUBMIT_GRACE_SECONDS = 15
+
 
 def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
     if not dt:
@@ -968,6 +969,22 @@ def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=datetime.now().astimezone().tzinfo).astimezone(timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def _get_user_id(current_user: dict) -> UUID:
+    uid = current_user.get("user_id") or current_user.get("id") or current_user.get("sub")
+    return UUID(str(uid))
+
+
+def _check_attempt_owner(attempt: Attempt, current_user: dict) -> None:
+    role = str(current_user.get("role") or current_user.get("user_role") or "").upper()
+    if role == "ADMIN":
+        return
+    if str(attempt.user_id) != str(_get_user_id(current_user)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn không có quyền truy cập lượt làm bài thi này!",
+        )
 
 
 def _load_snapshot_questions(db: Session, attempt_id: UUID) -> List[StudentQuestionView]:
@@ -998,7 +1015,7 @@ def join_exam(
     redis: Redis = Depends(get_redis),
     current_user: dict = Depends(get_current_user),
 ):
-    user_id = UUID(current_user["user_id"])
+    user_id = _get_user_id(current_user)
     exam = crud_exam.get_by_access_code(db, access_code=req.access_code.strip())
     if not exam:
         raise HTTPException(status_code=404, detail=f"Mã PIN '{req.access_code}' không tồn tại!")
@@ -1069,7 +1086,7 @@ def get_my_attempts(
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
-    user_id = UUID(current_user["user_id"])
+    user_id = _get_user_id(current_user)
     history_asc = db.exec(
         select(Attempt, Exam)
         .where(Attempt.user_id == user_id)
@@ -1114,6 +1131,17 @@ def get_attempt_result(
     attempt = crud_attempt.get_by_id(db, attempt_id)
     if not attempt:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài làm thi!")
+
+    # [FIX 2] Kiểm tra chủ bài
+    _check_attempt_owner(attempt, current_user)
+
+    # [FIX 1] Chặn xem kết quả / lộ đáp án khi bài đang làm dở
+    if attempt.status == "IN_PROGRESS":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Bài thi chưa được nộp, không thể xem kết quả!",
+        )
+
     exam = crud_exam.get_by_id(db, exam_id=attempt.exam_id)
     allow_review = exam.allow_review_answers if exam else True
 
@@ -1162,6 +1190,10 @@ def get_attempt_detail(
     attempt = crud_attempt.get_by_id(db, attempt_id)
     if not attempt:
         raise HTTPException(status_code=404, detail="Không tìm thấy lượt làm bài thi!")
+
+    # [FIX 2] Kiểm tra chủ bài
+    _check_attempt_owner(attempt, current_user)
+
     exam = crud_exam.get_by_id(db, exam_id=attempt.exam_id)
     duration = exam.duration_minutes if exam else 60
 
@@ -1191,9 +1223,19 @@ def get_attempt_detail(
 def save_attempt_draft(
     attempt_id: UUID,
     payload: Dict[str, Any],
+    db: Session = Depends(get_db),
     redis: Redis = Depends(get_redis),
     current_user: dict = Depends(get_current_user),
 ):
+    attempt = crud_attempt.get_by_id(db, attempt_id)
+    if not attempt:
+        raise HTTPException(status_code=404, detail="Không tìm thấy lượt làm bài thi!")
+
+    # [FIX 2] Kiểm tra chủ bài + không cho ghi nháp khi đã nộp
+    _check_attempt_owner(attempt, current_user)
+    if attempt.status != "IN_PROGRESS":
+        raise HTTPException(status_code=400, detail="Bài thi đã kết thúc, không thể lưu nháp!")
+
     answers = payload.get("answers", payload)
     try:
         redis.set(f"exam:draft:{attempt_id}", json.dumps(answers), ex=86400)
@@ -1210,12 +1252,27 @@ def submit_exam(
     redis: Redis = Depends(get_redis),
     current_user: dict = Depends(get_current_user),
 ):
-    user_id = UUID(current_user["user_id"])
     attempt = crud_attempt.get_by_id(db, attempt_id)
     if not attempt:
         raise HTTPException(status_code=404, detail="Không tìm thấy lượt thi!")
-    if str(attempt.user_id) != str(user_id):
-        raise HTTPException(status_code=403, detail="Bạn không có quyền nộp bài thi này!")
+
+    _check_attempt_owner(attempt, current_user)
+
+    # [FIX 3] Chặn nộp lại bài đã nộp
+    if attempt.status != "IN_PROGRESS":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Bài thi đã được nộp trước đó!",
+        )
+
+    # [FIX 3] Chặn nộp trễ quá deadline_at (cộng grace period 15s cho độ trễ mạng)
+    if attempt.deadline_at:
+        deadline_utc = _ensure_utc(attempt.deadline_at)
+        if deadline_utc and datetime.now(timezone.utc) > deadline_utc + timedelta(seconds=SUBMIT_GRACE_SECONDS):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Đã quá thời gian làm bài, không thể nộp bài!",
+            )
 
     result = crud_attempt.process_submit(db, attempt=attempt, submit_data=submit_data)
     try:
