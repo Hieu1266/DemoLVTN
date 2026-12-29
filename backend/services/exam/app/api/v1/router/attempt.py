@@ -2694,7 +2694,8 @@ def submit_exam(
             pass
         try:
             kafka.publish_submit(attempt_id, submit_data.answers)
-        except Exception:
+        except Exception as e:
+            print(f"[KAFKA SUBMIT ERROR] {type(e).__name__}: {e}", flush=True)
             try:
                 redis.delete(key)
             except Exception:
