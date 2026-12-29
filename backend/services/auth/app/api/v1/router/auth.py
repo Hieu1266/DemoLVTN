@@ -371,3 +371,159 @@ def update_me(
 ):
     updated_user = crud_user.update_user_profile(session, user, data)
     return to_read(updated_user, session)
+
+
+
+
+from app.core.email import send_otp_email
+import hashlib
+import secrets
+from datetime import datetime, timedelta, timezone
+from app.models.password_reset import PasswordReset
+from app.schemas.user import (
+    ForgotPasswordRequest,
+    VerifyOtpRequest,
+    VerifyOtpResponse,
+    ResetPasswordRequest,
+)
+from app.core.security import hash_password  # Kiểm tra lại tên hàm hash mật khẩu trong security.py của bạn
+
+
+def _hash_value(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+# 8. API QUÊN MẬT KHẨU (GỬI OTP) -> POST /api/v1/users/forgot-password
+@router.post("/forgot-password")
+def forgot_password(data: ForgotPasswordRequest, session: Session = Depends(get_db)):
+    user = crud_user.get_by_email(session, data.email)
+
+    # Bảo mật: Trả về câu chung chung để không lộ email nào đã đăng ký
+    if not user:
+        return {"message": "Nếu email tồn tại, mã OTP đã được gửi."}
+
+    # Vô hiệu hóa các mã OTP cũ chưa dùng của user này
+    old_records = session.exec(
+        select(PasswordReset).where(
+            PasswordReset.user_id == user.user_id,
+            PasswordReset.is_used == False,
+        )
+    ).all()
+    for rec in old_records:
+        rec.is_used = True
+        session.add(rec)
+
+    # Tạo OTP 6 số ngẫu nhiên (sống 10 phút)
+    otp = f"{secrets.randbelow(1_000_000):06d}"
+    reset_record = PasswordReset(
+        user_id=user.user_id,
+        otp_hash=_hash_value(otp),
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+        is_used=False,
+        attempts=0,
+    )
+    session.add(reset_record)
+    session.commit()
+
+    # TODO: Thay dòng print này bằng hàm gửi Email thật (smtplib / RabbitMQ)
+    send_otp_email(user.email, otp)
+
+    return {"message": "Nếu email tồn tại, mã OTP đã được gửi."}
+
+
+# 9. API XÁC THỰC OTP -> POST /api/v1/users/verify-otp
+@router.post("/verify-otp", response_model=VerifyOtpResponse)
+def verify_otp(data: VerifyOtpRequest, session: Session = Depends(get_db)):
+    user = crud_user.get_by_email(session, data.email)
+    if not user:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Mã OTP không đúng hoặc đã hết hạn")
+
+    record = session.exec(
+        select(PasswordReset)
+        .where(
+            PasswordReset.user_id == user.user_id,
+            PasswordReset.is_used == False,
+            PasswordReset.otp_hash.is_not(None),
+        )
+        .order_by(PasswordReset.created_at.desc())
+    ).first()
+
+    now = datetime.now(timezone.utc)
+    if not record:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Mã OTP không tồn tại hoặc đã được sử dụng")
+
+    expires_at = record.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+    if expires_at < now:
+        record.is_used = True
+        session.add(record)
+        session.commit()
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Mã OTP đã hết hạn")
+
+    if record.attempts >= 5:
+        record.is_used = True
+        session.add(record)
+        session.commit()
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Bạn đã nhập sai quá 5 lần, vui lòng gửi lại mã mới")
+
+    if record.otp_hash != _hash_value(data.otp):
+        record.attempts += 1
+        session.add(record)
+        session.commit()
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Mã OTP không chính xác")
+
+    # Đúng OTP -> Xóa OTP, tạo reset_token (sống 5 phút) để bước 3 dùng
+    reset_token = secrets.token_urlsafe(32)
+    record.otp_hash = None
+    record.reset_token_hash = _hash_value(reset_token)
+    record.expires_at = now + timedelta(minutes=5)
+    session.add(record)
+    session.commit()
+
+    return VerifyOtpResponse(reset_token=reset_token)
+
+
+# 10. API ĐẶT LẠI MẬT KHẨU -> POST /api/v1/users/reset-password
+@router.post("/reset-password")
+def reset_password(data: ResetPasswordRequest, session: Session = Depends(get_db)):
+    if data.new_password != data.confirm_password:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Mật khẩu xác nhận không khớp")
+
+    token_hash = _hash_value(data.reset_token)
+    record = session.exec(
+        select(PasswordReset).where(
+            PasswordReset.reset_token_hash == token_hash,
+            PasswordReset.is_used == False,
+        )
+    ).first()
+
+    now = datetime.now(timezone.utc)
+    if not record:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Phiên đặt lại mật khẩu không hợp lệ hoặc đã được sử dụng")
+
+    expires_at = record.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+    if expires_at < now:
+        record.is_used = True
+        session.add(record)
+        session.commit()
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Phiên đặt lại mật khẩu đã hết hạn, vui lòng thử lại")
+
+    user = session.get(User, record.user_id)
+    if not user:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Không tìm thấy người dùng")
+
+    # Cập nhật mật khẩu mới (đã hash) & đánh dấu token đã dùng
+    user.password = hash_password(data.new_password)
+    record.is_used = True
+    record.reset_token_hash = None
+
+    session.add(user)
+    session.add(record)
+    session.commit()
+
+    return {"message": "Đổi mật khẩu thành công! Vui lòng đăng nhập lại."}

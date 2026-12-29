@@ -521,6 +521,7 @@ API_TIERS = [
     (re.compile(r"^/api/v1/attempts/[^/]+/draft/?$"), 2),
     (re.compile(r"^/api/v1/users/login/?$"), 2),
     (re.compile(r"^/api/v1/auth/login/?$"), 2),
+    (re.compile(r"^/api/v1/attempts/[0-9a-fA-F-]{36}(/status)?/?$"), 2),
 ]
 
 _ID_SEG = re.compile(r"^(\d+|[0-9a-fA-F-]{8,})$")
@@ -705,6 +706,7 @@ app.add_middleware(
     allow_credentials=CORS_ORIGINS != ["*"],
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Retry-After"],
 )
 
 

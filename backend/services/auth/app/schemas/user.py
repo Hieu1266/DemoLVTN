@@ -84,3 +84,27 @@ class PaginatedUserResponse(BaseModel):
     page: int
     page_size: int
     total_pages: int
+
+
+
+from pydantic import BaseModel, EmailStr, Field
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+
+class VerifyOtpRequest(BaseModel):
+    email: EmailStr
+    otp: str = Field(..., min_length=6, max_length=6)
+
+
+class VerifyOtpResponse(BaseModel):
+    reset_token: str
+    message: str = "Xác thực OTP thành công"
+
+
+class ResetPasswordRequest(BaseModel):
+    reset_token: str
+    new_password: str = Field(..., min_length=6)
+    confirm_password: str = Field(..., min_length=6)

@@ -9,3 +9,4 @@ python-dotenv
 pydantic-settings
 psycopg[binary]
 redis
+confluent-kafka

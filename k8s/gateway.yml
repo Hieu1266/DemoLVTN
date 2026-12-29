@@ -25,7 +25,8 @@ spec:
         ports:
         - containerPort: 8088
         env:
-        
+        - name: WEB_CONCURRENCY
+          value: "3"
         - name: LB_MODE
           value: "p2c"
         - name: SLOW_START
