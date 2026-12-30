@@ -7,7 +7,8 @@ from app.core.database import init_db
 from app.api.v1.routers import api_router
 
 from app.pod_name_middleware import PodNameMiddleware
-
+from fastapi.concurrency import run_in_threadpool
+from app.core.paper_cache import invalidate
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -31,5 +32,17 @@ if settings.all_cors_origins():
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+@app.middleware("http")
+async def drop_paper_cache(request, call_next):
+    response = await call_next(request)
+    if (
+        request.method in ("POST", "PUT", "PATCH", "DELETE")
+        and request.url.path.startswith(("/api/v1/exams", "/api/v1/questions"))
+        and response.status_code < 400
+    ):
+        await run_in_threadpool(invalidate)
+    return response
+
 
 app.include_router(api_router, prefix="/api/v1")

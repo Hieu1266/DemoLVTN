@@ -217,7 +217,7 @@ from app.models.exam import Exam, ExamMatrix, ExamQuestion, ExamType
 from app.models.question import Question
 from app.core.grading import grade_question
 from app.schemas.attempt import StudentQuestionView
-
+from app.core.paper_cache import get_paper
 
 def _sanitize_for_student(q_data: Optional[dict]) -> dict:
     """Lọc whitelist dữ liệu câu hỏi gửi cho sinh viên (ẩn đáp án đúng)."""
@@ -297,15 +297,15 @@ class CRUDAttempt:
                     picked_ids.add(q.question_id)
                     selected_pairs.append((q, r.points))
         else:
-            eq_rows = db.exec(
-                select(ExamQuestion)
-                .where(ExamQuestion.exam_id == exam.exam_id)
-                .order_by(ExamQuestion.order_no.asc())
-            ).all()
-            for eq in eq_rows:
-                q = db.get(Question, eq.question_id)
-                if q:
-                    selected_pairs.append((q, eq.points))
+            selected_pairs = get_paper(
+                exam.exam_id,
+                lambda: db.exec(
+                    select(Question, ExamQuestion.points)
+                    .join(ExamQuestion, ExamQuestion.question_id == Question.question_id)
+                    .where(ExamQuestion.exam_id == exam.exam_id)
+                    .order_by(ExamQuestion.order_no.asc())
+                ).all(),
+            )
             random.shuffle(selected_pairs)
 
         sanitized_questions: List[StudentQuestionView] = []

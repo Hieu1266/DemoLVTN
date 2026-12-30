@@ -204,5 +204,9 @@ spec:
           # 3. App / Audit Logs (Giữ 1 ngày)
           create app-log      3 --config retention.ms=86400000
 
+          create exam-submit-dlq 3 --config retention.ms=604800000
+
+
+          
           echo "Danh sách topic đã khởi tạo thành công:"
           $BIN/kafka-topics.sh --bootstrap-server $BS --list
